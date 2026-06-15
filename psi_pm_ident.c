@@ -5,7 +5,8 @@
  * 状态机流程：
  *
  *   INIT
- *    │  初始化 psi_pm、beta、T_max
+ *    │  输入校验（NULL、量程、正负）→ 失败则直接转 ERROR
+ *    │  通过后初始化 psi_pm、beta、T_max
  *    ▼
  *   CALC_IDQ ◄─────────────────────────────────────┐
  *    │  id = −Is·sin(β)，iq = Is·cos(β)            │
@@ -38,36 +39,57 @@
  *  内部辅助：Ld/Lq 双线性插值查表
  *
  *  查表结果写入 self->Internal.Ld / Lq。
- *  插值中间索引和权重复用 Internal 中的 idx_*/w_* 字段，
- *  函数体内无独立局部变量。
+ *  内部索引和权重复用 Internal 中的 idx_xx/w_xx 字段（无持久意义，
+ *  仅作本次调用的工作区）。
  *
  *  边界处理：
- *    · id/iq 超出表格范围时权重夹紧至 [0,1]（零阶外推）
+ *    · id/iq 值落在轴范围以外时权重夹紧至 [0, 1]（边界处保持外推）
+ *    · 相邻断点相同（span = 0）时取下界值，避免 0/0 = NaN 传播
+ *    · idx_hi 越界（值超过表格最大断点）时回退至最后一段
+ *
+ *  前提：调用前 INIT 已验证 id_size >= 2, iq_size >= 2，
+ *        此处仍保留防御性检查以应对异常调用路径。
  * ==================================================================== */
 static void LdqTable_Lookup(PsiPmIdent_t *self)
 {
     const LdqTable_t      *tbl  = self->In.ldq_table;
     PsiPmIdent_Internal_t *intl = &self->Internal;
+    float                  span;          /* 区间宽度，用于防除零           */
+    float                  ld_at_iq_lo;   /* 在 iq_lo 行沿 id 插值的 Ld 中间值 */
+    float                  ld_at_iq_hi;   /* 在 iq_hi 行沿 id 插值的 Ld 中间值 */
+    float                  lq_at_iq_lo;
+    float                  lq_at_iq_hi;
 
-    /* ---------- 查找 id 方向区间下界（升序轴）---------- */
+    /* ---------- 防御性尺寸保护 ---------- */
+    if ((tbl->id_size < 2U) || (tbl->iq_size < 2U))
+    {
+        intl->Ld = 0.0f;
+        intl->Lq = 0.0f;
+        return;
+    }
+
+    /* ---------- 查找 id 方向区间下界 ----------
+     *  循环条件写为 (idx_id_lo + 1U < id_size) 而非 (idx_id_lo < id_size - 1U)，
+     *  避免 id_size 为 uint8_t 时 0U - 1U 产生无符号下溢（= 255）。
+     */
     intl->idx_id_lo = 0U;
-    while ((intl->idx_id_lo < (uint8_t)(tbl->id_size - 1U)) &&
+    while (((uint8_t)(intl->idx_id_lo + 1U) < tbl->id_size) &&
            (tbl->id_axis[intl->idx_id_lo + 1U] <= intl->id))
     {
         intl->idx_id_lo++;
     }
     intl->idx_id_hi = intl->idx_id_lo + 1U;
 
-    /* 防止上界越界（id 超出表格最大值时钳位至最后一段）*/
+    /* 当 id 落在或超出最后断点时，回退至最后一段（越界保护）*/
     if (intl->idx_id_hi >= tbl->id_size)
     {
         intl->idx_id_hi = (uint8_t)(tbl->id_size - 1U);
         intl->idx_id_lo = (uint8_t)(tbl->id_size - 2U);
     }
 
-    /* ---------- 查找 iq 方向区间下界（升序轴）---------- */
+    /* ---------- 查找 iq 方向区间下界 ---------- */
     intl->idx_iq_lo = 0U;
-    while ((intl->idx_iq_lo < (uint8_t)(tbl->iq_size - 1U)) &&
+    while (((uint8_t)(intl->idx_iq_lo + 1U) < tbl->iq_size) &&
            (tbl->iq_axis[intl->idx_iq_lo + 1U] <= intl->iq))
     {
         intl->idx_iq_lo++;
@@ -80,36 +102,60 @@ static void LdqTable_Lookup(PsiPmIdent_t *self)
         intl->idx_iq_lo = (uint8_t)(tbl->iq_size - 2U);
     }
 
-    /* ---------- 计算插值权重 ---------- */
-    intl->w_id = (intl->id - tbl->id_axis[intl->idx_id_lo]) /
-                 (tbl->id_axis[intl->idx_id_hi] - tbl->id_axis[intl->idx_id_lo]);
+    /* ---------- id 方向插值权重（防除零：span=0 时取下界）---------- */
+    span = tbl->id_axis[intl->idx_id_hi] - tbl->id_axis[intl->idx_id_lo];
+    if (span > 0.0f)
+    {
+        intl->w_id = (intl->id - tbl->id_axis[intl->idx_id_lo]) / span;
+        if (intl->w_id < 0.0f) { intl->w_id = 0.0f; }
+        if (intl->w_id > 1.0f) { intl->w_id = 1.0f; }
+    }
+    else
+    {
+        intl->w_id = 0.0f;
+    }
 
-    intl->w_iq = (intl->iq - tbl->iq_axis[intl->idx_iq_lo]) /
-                 (tbl->iq_axis[intl->idx_iq_hi] - tbl->iq_axis[intl->idx_iq_lo]);
+    /* ---------- iq 方向插值权重（防除零）---------- */
+    span = tbl->iq_axis[intl->idx_iq_hi] - tbl->iq_axis[intl->idx_iq_lo];
+    if (span > 0.0f)
+    {
+        intl->w_iq = (intl->iq - tbl->iq_axis[intl->idx_iq_lo]) / span;
+        if (intl->w_iq < 0.0f) { intl->w_iq = 0.0f; }
+        if (intl->w_iq > 1.0f) { intl->w_iq = 1.0f; }
+    }
+    else
+    {
+        intl->w_iq = 0.0f;
+    }
 
-    /* 夹紧至 [0, 1]，覆盖超范围情形 */
-    if (intl->w_id < 0.0f) { intl->w_id = 0.0f; }
-    if (intl->w_id > 1.0f) { intl->w_id = 1.0f; }
-    if (intl->w_iq < 0.0f) { intl->w_iq = 0.0f; }
-    if (intl->w_iq > 1.0f) { intl->w_iq = 1.0f; }
-
-    /* ---------- 双线性插值求 Ld ----------
-     *  (id_lo, iq_lo)──(id_hi, iq_lo)
-     *       │                  │
-     *  (id_lo, iq_hi)──(id_hi, iq_hi)
+    /* ---------- 嵌套双线性插值 ----------
+     *  先沿 id 轴对 iq_lo 和 iq_hi 两行各做一次线性插值，
+     *  再沿 iq 轴对两个中间结果做一次线性插值。
+     *
+     *  图示（● 为断点，★ 为查询点）：
+     *
+     *    iq_hi  Ld[id_lo][iq_hi] ──── ld_at_iq_hi ──── Ld[id_hi][iq_hi]
+     *                                        │
+     *                                       ★  (id, iq)
+     *                                        │
+     *    iq_lo  Ld[id_lo][iq_lo] ──── ld_at_iq_lo ──── Ld[id_hi][iq_lo]
+     *                    id_lo                              id_hi
      */
-    intl->Ld =
-        tbl->Ld_tbl[intl->idx_id_lo][intl->idx_iq_lo] * (1.0f - intl->w_id) * (1.0f - intl->w_iq)
-      + tbl->Ld_tbl[intl->idx_id_hi][intl->idx_iq_lo] *         intl->w_id  * (1.0f - intl->w_iq)
-      + tbl->Ld_tbl[intl->idx_id_lo][intl->idx_iq_hi] * (1.0f - intl->w_id) *         intl->w_iq
-      + tbl->Ld_tbl[intl->idx_id_hi][intl->idx_iq_hi] *         intl->w_id  *         intl->w_iq;
+    ld_at_iq_lo = tbl->Ld_tbl[intl->idx_id_lo][intl->idx_iq_lo] * (1.0f - intl->w_id)
+                + tbl->Ld_tbl[intl->idx_id_hi][intl->idx_iq_lo] *          intl->w_id;
 
-    /* ---------- 双线性插值求 Lq ---------- */
-    intl->Lq =
-        tbl->Lq_tbl[intl->idx_id_lo][intl->idx_iq_lo] * (1.0f - intl->w_id) * (1.0f - intl->w_iq)
-      + tbl->Lq_tbl[intl->idx_id_hi][intl->idx_iq_lo] *         intl->w_id  * (1.0f - intl->w_iq)
-      + tbl->Lq_tbl[intl->idx_id_lo][intl->idx_iq_hi] * (1.0f - intl->w_id) *         intl->w_iq
-      + tbl->Lq_tbl[intl->idx_id_hi][intl->idx_iq_hi] *         intl->w_id  *         intl->w_iq;
+    ld_at_iq_hi = tbl->Ld_tbl[intl->idx_id_lo][intl->idx_iq_hi] * (1.0f - intl->w_id)
+                + tbl->Ld_tbl[intl->idx_id_hi][intl->idx_iq_hi] *          intl->w_id;
+
+    intl->Ld = ld_at_iq_lo * (1.0f - intl->w_iq) + ld_at_iq_hi * intl->w_iq;
+
+    lq_at_iq_lo = tbl->Lq_tbl[intl->idx_id_lo][intl->idx_iq_lo] * (1.0f - intl->w_id)
+                + tbl->Lq_tbl[intl->idx_id_hi][intl->idx_iq_lo] *          intl->w_id;
+
+    lq_at_iq_hi = tbl->Lq_tbl[intl->idx_id_lo][intl->idx_iq_hi] * (1.0f - intl->w_id)
+                + tbl->Lq_tbl[intl->idx_id_hi][intl->idx_iq_hi] *          intl->w_id;
+
+    intl->Lq = lq_at_iq_lo * (1.0f - intl->w_iq) + lq_at_iq_hi * intl->w_iq;
 }
 
 /* ====================================================================
@@ -137,9 +183,23 @@ void PsiPmIdent_Run(PsiPmIdent_t *self)
     {
         /* ============================================================
          * 步骤 1 — INIT
-         *   加载外层初始值，复位内层扫描变量
+         *   输入参数合法性检查；任一条件不满足直接转 ERROR。
+         *   通过后加载外层初始值，复位内层扫描变量。
          * ============================================================ */
         case PSIPM_STATE_INIT:
+            if (   (self->In.ldq_table               == (const LdqTable_t *)0)
+                || (self->In.ldq_table->id_size        < 2U)
+                || (self->In.ldq_table->iq_size        < 2U)
+                || (self->In.Is_rated                 <= 0.0f)
+                || (self->In.T_rated                  <= 0.0f)
+                || (self->In.p                        <  1.0f)
+                || (self->In.psi_pm_step              <= 0.0f)
+                || (self->In.beta_step                <= 0.0f)
+                || (self->In.psi_pm_start             >= self->In.psi_pm_max))
+            {
+                self->Internal.state = PSIPM_STATE_ERROR;
+                break;
+            }
             self->Internal.psi_pm    = self->In.psi_pm_start;
             self->Internal.beta      = 0.0f;
             self->Internal.T_max     = 0.0f;
