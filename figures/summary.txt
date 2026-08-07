@@ -1,0 +1,27 @@
+PMSM Flux Observer Rs Sensitivity — Summary
+================================================
+Rs=0.5 Ohm, Ls=0.008 H, psi_f=0.12 Wb, id=0.0 A, iq=8.0 A, omega_c=8.0
+|psi_s| = 0.136000 Wb
+
+Analytical Rs-only |dpsi|/psi_f for dRs/Rs=10%:
+  @100 rad/s : 3.323 %
+  @500 rad/s : 0.667 %
+
+Time-domain relative RMS flux error (vs true psi):
+  we=60.0, Rs_hat/Rs=1.10: VM=16.198%, CM=0.000%, Hybrid=1.858%, VM_Rs-only=4.852%
+  we=60.0, Rs_hat/Rs=1.20: VM=19.843%, CM=0.000%, Hybrid=2.277%, VM_Rs-only=9.704%
+  we=300.0, Rs_hat/Rs=1.10: VM=3.975%, CM=0.000%, Hybrid=3.926%, VM_Rs-only=0.985%
+  we=600.0, Rs_hat/Rs=1.10: VM=3.089%, CM=0.000%, Hybrid=3.087%, VM_Rs-only=0.493%
+
+Analytical vs sim (Rs-only) max relative difference: 1.093%
+
+Per-case cross-check:
+  we=80.0, dRs=5%: ana=0.002488, sim=0.002494, diff=0.250%
+  we=80.0, dRs=10%: ana=0.004975, sim=0.004988, diff=0.250%
+  we=80.0, dRs=20%: ana=0.009950, sim=0.009975, diff=0.250%
+  we=200.0, dRs=5%: ana=0.000999, sim=0.001010, diff=1.093%
+  we=200.0, dRs=10%: ana=0.001998, sim=0.002020, diff=1.093%
+  we=200.0, dRs=20%: ana=0.003997, sim=0.004040, diff=1.093%
+  we=500.0, dRs=5%: ana=0.000400, sim=0.000402, diff=0.545%
+  we=500.0, dRs=10%: ana=0.000800, sim=0.000804, diff=0.545%
+  we=500.0, dRs=20%: ana=0.001600, sim=0.001609, diff=0.545%
